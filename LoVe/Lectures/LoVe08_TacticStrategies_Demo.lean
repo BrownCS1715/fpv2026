@@ -137,6 +137,143 @@ Add an argument to `interp`: `dict : ℕ → Prop` assigning atoms to propositio
 -/
 
 
+/-
+Another, slightly more realistic, example of this:
+proving equalities in a *monoid*. (Thanks to Bhavik Mehta for this code!)
+We implement  a tactic `monoid` that proves equalities in an arbitrary monoid, where both
+sides are built out of `*`, `1` and opaque atoms; `*` is associative.
+It works by *proof by reflection*: rather than assembling a proof term by rewriting, it
+* reflects each side of the goal into an element of a syntactic datatype `MExpr M`,
+* computes a normal form of each side (a flat `List M` of the atoms, with `1`s dropped and all
+  products reassociated to the right),
+* checks the two normal forms are equal, and
+* closes the goal with a single soundness lemma `eq_of_flatten_eq`, whose hypothesis is discharged
+  by `rfl`.
+The correctness of the whole tactic reduces to the once-and-for-all proved lemma
+`eval_eq_evalList_flatten`, so no per-goal proof search over the monoid axioms is needed.
+It does not assume commutativity, so it will not prove `a * b = b * a`, and it treats powers `a ^ n`
+as opaque atoms.
+-/
+
+namespace Mathlib.Tactic.MonoidReflection
+
+/-- Reflected syntax of a monoid expression. Atoms carry the monoid element itself. -/
+inductive MExpr (M : Type) where
+  /-- The identity `1`. -/
+  | one : MExpr M
+  /-- An atom: an opaque element of `M`. -/
+  | atom : M → MExpr M
+  /-- A product of two expressions. -/
+  | mul : MExpr M → MExpr M → MExpr M
+
+variable {M : Type}
+
+/-- Interpret a flat list of atoms as their product. -/
+def evalList [Monoid M] : List M → M
+| [] => 1
+| x :: xs => x * evalList xs
+
+namespace MExpr
+
+/-- Flatten an expression to the `List` of its atoms, in order, dropping `1`s. -/
+def flatten : MExpr M → List M
+| .one => []
+| .atom x => [x]
+| .mul a b => a.flatten ++ b.flatten
+
+variable [Monoid M]
+
+/-- Interpret a reflected expression back as an element of `M`. -/
+def eval : MExpr M → M
+| .one => 1
+| .atom x => x
+| .mul a b => a.eval * b.eval
+
+theorem evalList_append (l₁ l₂ : List M) :
+    evalList (l₁ ++ l₂) = evalList l₁ * evalList l₂ := by
+  induction l₁ with
+  | nil => simp [evalList]
+  | cons x xs ih => simp [evalList, ih, mul_assoc]
+
+/-- Soundness: an expression equals the product of its normal form. -/
+theorem eval_eq_evalList_flatten (e : MExpr M) :
+    e.eval = evalList e.flatten := by
+  induction e with
+  | one => simp [flatten, eval, evalList]
+  | atom x => simp [flatten, eval, evalList]
+  | mul a b iha ihb => simp [flatten, eval, evalList_append, iha, ihb]
+
+/-- If two expressions flatten to the same list, their interpretations are equal. This is the
+lemma the tactic applies; the hypothesis `h` is proved by `rfl`. -/
+theorem eq_of_flatten_eq (e₁ e₂ : MExpr M) (h : e₁.flatten = e₂.flatten) :
+    e₁.eval = e₂.eval := by
+  rw [eval_eq_evalList_flatten e₁, eval_eq_evalList_flatten e₂, h]
+
+end MExpr
+
+example [Monoid M] {a b c : M} : a * b * c = a * (b * c) := by
+  apply MExpr.eq_of_flatten_eq
+    (.mul (.mul (.atom a) (.atom b)) (.atom c))
+    (.mul (.atom a) (.mul (.atom b) (.atom c)))
+  rfl
+
+open Lean Elab Meta Tactic
+
+/-! ### The reflection procedure and the tactic -/
+
+/-- Reflect a monoid-valued `Expr` of type `ty` into an `MExpr ty`: `*` becomes `MExpr.mul`, the
+numeral `1` (which elaborates to `OfNat.ofNat _ 1 _`) becomes `MExpr.one`, and anything else
+becomes an atom. -/
+partial def reflect (ty : Expr) (e : Expr) : MetaM Expr := do
+  match_expr e with
+  | HMul.hMul _ _ _ _ a b =>
+    let ra ← reflect ty a
+    let rb ← reflect ty b
+    mkAppM ``MExpr.mul #[ra, rb]
+  | OfNat.ofNat _ n _ =>
+    if n.rawNatLit? == some 1 then mkAppOptM ``MExpr.one #[some ty]
+    else mkAppM ``MExpr.atom #[e]
+  | _ => mkAppM ``MExpr.atom #[e]
+
+/-- `monoid` proves goals of the form `a = b` in a monoid, where both sides are built from `*`, `1`
+and atoms, by normalising each side and comparing the results. It does not use commutativity. -/
+elab "monoid" : tactic => liftMetaFinishingTactic fun goal ↦ do
+  let goalType ← goal.getType'
+  let some (ty, lhs, rhs) := goalType.eq?
+  | throwError "monoid: goal is not an equality"
+  let e₁ ← reflect ty lhs
+  let e₂ ← reflect ty rhs
+  -- The normal forms are lists of the actual atoms; check they are defeq and build the `rfl` proof.
+  let fl₁ ← mkAppM ``MExpr.flatten #[e₁]
+  let fl₂ ← mkAppM ``MExpr.flatten #[e₂]
+  unless ← isDefEq fl₁ fl₂ do
+    throwError "monoid: the two sides do not have the same normal form"
+  let h ← mkEqRefl fl₁
+  let proof ← mkAppM ``MExpr.eq_of_flatten_eq #[e₁, e₂, h]
+  goal.assign proof
+
+/-! ### Examples -/
+
+section Examples
+
+variable {M : Type} [Monoid M]
+
+variable (a b c d : M)
+
+-- set_option pp.all true
+
+example : a * b * c = a * (b * c) := by monoid
+example : a * 1 * b = a * b := by monoid
+example : 1 * a * 1 = a := by monoid
+example : (a * b) * (c * 1) = a * (b * c) := by monoid
+example : ((a * b) * c) * d = a * (b * (c * d)) := by? monoid
+example : a * a * b = a * (a * b) := by? monoid
+
+
+end Examples
+
+end Mathlib.Tactic.MonoidReflection
+
 
 /-!
 
